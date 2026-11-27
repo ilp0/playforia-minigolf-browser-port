@@ -170,6 +170,16 @@ try {
  const full=archive.createMatchRecording(['Full'],{mode:'solo'});
  await withEnv('AAPELI_REPLAY_MAX_BYTES','1',async()=>{assert.equal((await put(full.id,'0-0',full.token,ballsOnly(1))).status,507);});
  await withEnv('AAPELI_REPLAY_MIN_FREE_BYTES',String(Number.MAX_SAFE_INTEGER),async()=>{assert.equal((await put(full.id,'0-0',full.token,ballsOnly(1))).status,507);});
+ // Free-inode floor: other games' databases on the volume need inodes for their journals.
+ await withEnv('AAPELI_REPLAY_MIN_FREE_INODES',String(Number.MAX_SAFE_INTEGER),async()=>{
+  assert.equal((await put(full.id,'0-0',full.token,ballsOnly(1))).status,507);
+  let refusedError=0;const refused=archive.createMatchRecording(['Refused'],{mode:'solo'},undefined,0,()=>{refusedError++;});
+  await archive.flushMatchReplays();
+  assert.equal(refusedError,1);assert.equal(existsSync(join(root,refused.id)),false);
+  assert.equal((await put(refused.id,'0-0',refused.token,ballsOnly(1))).status,507);
+  archive.finishMatchRecording(refused,'ended');await archive.flushMatchReplays();
+  assert.equal(existsSync(join(root,refused.id)),false);
+ });
  assert.equal((await put(full.id,'0-0',full.token,ballsOnly(1))).status,200);
  await archive.flushMatchReplays();
 

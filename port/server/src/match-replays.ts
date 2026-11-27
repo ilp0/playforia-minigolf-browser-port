@@ -16,6 +16,7 @@
  *   AAPELI_REPLAY_MAX_ASSET_BYTES   1 MiB       per PNG asset (413)
  *   AAPELI_REPLAY_MIN_FREE_BYTES    256 MiB     free-space floor on the archive filesystem (507)
  *   AAPELI_REPLAY_MAX_BYTES         512 MiB     total archive size (507)
+ *   AAPELI_REPLAY_MIN_FREE_INODES   16384       free-inode floor on the archive filesystem (507)
  *
  * A floor at or above the volume's size refuses every chunk while matches are
  * still created. A recording is indexed to its owner's profile only once a
@@ -53,6 +54,7 @@ export function replayLimits() {
         maxAssetBytes: envLimit('AAPELI_REPLAY_MAX_ASSET_BYTES', 1024 * 1024),
         minFreeBytes: envLimit('AAPELI_REPLAY_MIN_FREE_BYTES', 256 * 1024 * 1024),
         maxTotalBytes: envLimit('AAPELI_REPLAY_MAX_BYTES', 512 * 1024 * 1024),
+        minFreeInodes: envLimit('AAPELI_REPLAY_MIN_FREE_INODES', 16_384),
     };
 }
 
@@ -102,7 +104,7 @@ async function exists(file: string): Promise<boolean> {
 // ---- Archive-wide capacity -------------------------------------------------
 
 let archiveBytes: number | null = null, scanning = false, unscannedBytes = 0;
-let freeCache: { at: number; free: number } | null = null;
+let freeCache: { at: number; free: number; inodes: number } | null = null;
 
 function addArchiveBytes(n: number): void {
     if (archiveBytes === null) unscannedBytes += n; else archiveBytes += n;
@@ -128,19 +130,28 @@ function scanArchive(): void {
         unscannedBytes = 0;
     })().catch(e => console.error('Replay archive scan:', e)).finally(() => { scanning = false; });
 }
-async function freeBytes(): Promise<number> {
-    if (freeCache && Date.now() - freeCache.at < 5000) return freeCache.free;
+async function freeSpace(): Promise<{ free: number; inodes: number }> {
+    if (freeCache && Date.now() - freeCache.at < 5000) return freeCache;
     const stats = await statfs(root);
-    freeCache = { at: Date.now(), free: Number(stats.bavail) * Number(stats.bsize) };
-    return freeCache.free;
+    // Filesystems without a fixed inode table report no files at all; they have no floor to keep.
+    freeCache = { at: Date.now(), free: Number(stats.bavail) * Number(stats.bsize), inodes: Number(stats.files) > 0 ? Number(stats.ffree) : Infinity };
+    return freeCache;
 }
-async function reserveCapacity(bytes: number): Promise<void> {
+/**
+ * Refuse a write that would break the archive budget. Every chunk, asset and
+ * recording is a file: the volume is shared with other games' databases, which
+ * need free inodes to create their journals, so files count as well as bytes.
+ */
+async function reserveCapacity(bytes: number, files: number): Promise<void> {
     const limits = replayLimits();
     scanArchive();
     const known = archiveBytes ?? unscannedBytes;
     if (known + bytes > limits.maxTotalBytes) throw new HttpError(507, 'Replay storage unavailable');
-    if ((await freeBytes()) - bytes < limits.minFreeBytes) throw new HttpError(507, 'Replay storage unavailable');
-    if (freeCache) freeCache.free -= bytes;
+    const space = await freeSpace();
+    if (space.free - bytes < limits.minFreeBytes) throw new HttpError(507, 'Replay storage unavailable');
+    if (space.inodes - files < limits.minFreeInodes) throw new HttpError(507, 'Replay storage unavailable');
+    space.free -= bytes;
+    space.inodes -= files;
 }
 
 // ---- Live recordings -------------------------------------------------------
@@ -152,6 +163,8 @@ interface Live {
     id: string;
     started: number;
     ended: number | null;
+    /** Creation was refused for lack of storage; nothing of it is on disk. */
+    refused?: boolean;
     meta: Record<string, any>;
     /** Serialized disk work (meta, events, index) so writes land in order. */
     io: Promise<void>;
@@ -179,8 +192,10 @@ const dirOf = (id: string) => path.join(root, id);
 const markerOf = (id: string) => path.join(root, 'live', id);
 
 function enqueue(rec: Live, task: () => Promise<void>): Promise<void> {
-    rec.io = rec.io.then(task).catch(e => {
-        console.error('Replay storage:', e);
+    // A recording refused at creation has no directory; later writes are dropped quietly.
+    rec.io = rec.io.then(() => rec.refused ? undefined : task()).catch(e => {
+        console.error('Replay storage:', e instanceof HttpError ? e.message : e);
+        if (e instanceof HttpError && e.status === 507) rec.refused = true;
         if (!rec.failed) { rec.failed = true; rec.onError?.(); }
     });
     return rec.io;
@@ -274,6 +289,8 @@ export function createMatchRecording(players: string[], settings: Record<string,
     };
     live.set(id, rec);
     enqueue(rec, async () => {
+        // Directory, assets.list, restart marker, meta.json and events.jsonl.
+        await reserveCapacity(0, 5);
         await mkdir(dirOf(id), { recursive: true });
         await appendFile(path.join(dirOf(id), 'assets.list'), '');
         await mkdir(path.dirname(markerOf(id)), { recursive: true });
@@ -477,7 +494,7 @@ async function storeValidated(rec: Live, name: string, view: number, raw: Buffer
     }
     const needed = packed.length + fresh.reduce((sum, [, data]) => sum + data.length, 0);
     if ((rec.viewBytes.get(view) ?? 0) + needed > limits.maxViewBytes) throw new HttpError(413, 'Replay size limit reached');
-    await reserveCapacity(needed);
+    await reserveCapacity(needed, fresh.length + 1);
     if (fresh.length) await mkdir(path.join(root, 'assets'), { recursive: true });
     for (const [hash, data] of fresh) {
         await atomicWrite(path.join(root, 'assets', hash + '.png'), data);
