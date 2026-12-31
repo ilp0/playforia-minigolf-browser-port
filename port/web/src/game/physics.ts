@@ -516,22 +516,26 @@ function handleWallCollision(ball: BallState, ctx: PhysicsContext, n: Neighbors,
   if (bottom && n.b === 23) bottom = false;
   if (top && n.t === 23) top = false;
 
-  // Inside-corner suppression - match Java:1324-1362, with one
-  // correction: each suppression only fires when the ball is actually
-  // moving INTO that corner (both axes pointing toward it). The
-  // original rule fired purely on geometry, so a ball approaching a
-  // wall from below at vx=0 with another wall extending to its left
-  // would see (top, tl, left) all flagged as walls, the rule would
-  // clear `top`, and the ball would phase straight through. By
-  // requiring (vx<0, vy<0) for the TL corner we let the top-wall
-  // reflection fire normally when the ball isn't moving toward the
-  // corner along both axes. Also reproduces correctly for genuine
-  // wedge cases (vx>0, vy<0 into a TR corner) — the diagonal
-  // reflection block below handles those.
+  // Inside-corner suppression - Java:1324-1362. In a three-sided corner
+  // the two straight walls are cleared (on geometry alone, as in the
+  // original) so the diagonal reflection below handles the bounce.
+  //
+  // One correction. The diagonal reflection compares velocities strictly,
+  // so a ball with vx or vy exactly 0 matches none of its cases: nothing
+  // reflects and the ball phases straight through the wall (AdventureIV,
+  // action (0, 33), went through 4 walls). In that one case the walls are
+  // left in place and the plain wall reflection runs. Exact zeros only come
+  // from axis-aligned no-wobble shots, so real games are unaffected.
+  //
+  // An earlier fix gated the suppression on the ball moving into the
+  // corner on both axes. That also changed bounces the original got
+  // right: GeloplegiaII's hole-in-one arrives at a TL corner with
+  // vx slightly > 0, vy < 0, and needs the diagonal reflection.
+  const axisAligned = ball.vx === 0 || ball.vy === 0;
   if (
     top && tr && right &&
     (n.t < 20 || n.t > 23) && (n.tr < 20 || n.tr > 23) && (n.r < 20 || n.r > 23) &&
-    ball.vx > 0 && ball.vy < 0
+    !axisAligned
   ) {
     right = false;
     top = false;
@@ -539,7 +543,7 @@ function handleWallCollision(ball: BallState, ctx: PhysicsContext, n: Neighbors,
   if (
     right && br && bottom &&
     (n.r < 20 || n.r > 23) && (n.br < 20 || n.br > 23) && (n.b < 20 || n.b > 23) &&
-    ball.vx > 0 && ball.vy > 0
+    !axisAligned
   ) {
     bottom = false;
     right = false;
@@ -547,7 +551,7 @@ function handleWallCollision(ball: BallState, ctx: PhysicsContext, n: Neighbors,
   if (
     bottom && bl && left &&
     (n.b < 20 || n.b > 23) && (n.bl < 20 || n.bl > 23) && (n.l < 20 || n.l > 23) &&
-    ball.vx < 0 && ball.vy > 0
+    !axisAligned
   ) {
     left = false;
     bottom = false;
@@ -555,7 +559,7 @@ function handleWallCollision(ball: BallState, ctx: PhysicsContext, n: Neighbors,
   if (
     left && tl && top &&
     (n.l < 20 || n.l > 23) && (n.tl < 20 || n.tl > 23) && (n.t < 20 || n.t > 23) &&
-    ball.vx < 0 && ball.vy < 0
+    !axisAligned
   ) {
     top = false;
     left = false;
